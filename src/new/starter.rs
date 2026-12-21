@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use toml_edit::DocumentMut;
 
+use crate::package_manager::PackageManager;
 use crate::run::{self, succeed};
 use crate::{project, style, toolchain, update};
 
@@ -51,15 +52,21 @@ pub fn invalid_name(name: &str) -> Option<String> {
         .then(|| format!("`{}` already exists; choose another name", destination.display()))
 }
 
-pub fn create(name: &str, stack: Stack, interactive: bool) -> Result<PathBuf> {
+/// Create the application, installing its frontend dependencies with `package_manager`, or with
+/// the one the starter app's lock file names.
+pub fn create(name: &str, stack: Stack, interactive: bool, package_manager: Option<PackageManager>) -> Result<PathBuf> {
     if let Some(problem) = invalid_name(name) {
         bail!(problem);
     }
     let destination = std::env::current_dir()?.join(name);
-    // Check for npm first, so a missing npm doesn't fail the command after installing Rust or Go...
+    // Check for the package manager first, so a missing one doesn't fail the command after
+    // installing Rust or Go. Without an option, that's npm, which the starter app's lock file names...
+    let checked = package_manager.unwrap_or_default();
     ensure!(
-        Command::new(run::program("npm")).arg("--version").output().is_ok(),
-        "`npm` isn't installed; install Node.js from https://nodejs.org"
+        checked.is_installed(),
+        "`{}` isn't installed; {}",
+        checked.name(),
+        checked.install_hint()
     );
     toolchain::ensure(stack, interactive)?;
 
@@ -79,12 +86,25 @@ pub fn create(name: &str, stack: Stack, interactive: bool) -> Result<PathBuf> {
         }
         result
     })?;
-    style::task("Installing npm dependencies...", "npm dependencies installed", || {
-        let mut npm = run::tool("npm");
-        npm.args(["install", "--no-audit", "--no-fund", "--loglevel=error"]);
-        let failure = format!("npm couldn't install dependencies in `{}`", destination.display());
-        succeed(npm.current_dir(&destination), &failure)
-    })?;
+    let manager = package_manager.unwrap_or_else(|| PackageManager::detect(&destination));
+    let label = manager.name();
+    style::task(
+        &format!("Installing {label} dependencies..."),
+        &format!("{label} dependencies installed"),
+        || {
+            // As laravel/installer does: the scripts run the chosen package manager, and no other
+            // package manager's lock file pins versions it doesn't read...
+            manager.configure_package_scripts(&destination)?;
+            manager.remove_other_lock_files(&destination);
+            let mut install = manager.program();
+            install.arg("install");
+            if manager == PackageManager::Npm {
+                install.args(["--no-audit", "--no-fund", "--loglevel=error"]);
+            }
+            let failure = format!("{label} couldn't install dependencies in `{}`", destination.display());
+            succeed(install.current_dir(&destination), &failure)
+        },
+    )?;
     style::task("Compiling the application...", "Application compiled", || {
         let built = match stack {
             Stack::Rust => run::build_rust(&destination, false),

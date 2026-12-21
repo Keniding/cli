@@ -11,6 +11,7 @@ use anyhow::{Result, bail};
 use clap::Parser;
 
 use crate::agent::Agent;
+use crate::package_manager::PackageManagerOptions;
 use crate::style::{self, Colors, Tone};
 use crate::{prompt, update};
 
@@ -36,6 +37,8 @@ pub struct Options {
     go: bool,
     #[command(flatten)]
     php_options: php::PhpOptions,
+    #[command(flatten)]
+    package_manager: PackageManagerOptions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +103,7 @@ pub fn run(
                 bail!(problem);
             }
             ping_new_install(language, agent);
-            starter::create(&name, stack, interactive)?;
+            starter::create(&name, stack, interactive, options.package_manager.chosen())?;
             if interactive {
                 star::offer(stack.github_repository())?;
             }
@@ -122,6 +125,7 @@ pub fn run(
             if !options.php_options.force && php::installation_directory(&name)?.exists() {
                 bail!("Application already exists!");
             }
+            options.php_options.package_manager = options.package_manager.chosen();
             php::ask(&mut options.php_options, interactive)?;
             *directory = Some(php::installation_directory(&name)?);
             ping_new_install(language, agent);

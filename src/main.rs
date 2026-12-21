@@ -1,5 +1,6 @@
 mod agent;
 mod new;
+mod package_manager;
 mod project;
 mod prompt;
 mod run;

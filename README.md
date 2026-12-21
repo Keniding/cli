@@ -54,19 +54,30 @@ Once the installation finishes, the CLI prints the commands to start your local 
 - [Laravel for Rust documentation](https://laravel.com/rust/docs)
 - [Laravel for Go documentation](https://laravel.com/go/docs)
 
+### Choosing a package manager
+
+Every language installs its frontend dependencies with npm by default. To use another package manager, pass `--pnpm`, `--bun`, or `--yarn` (or `--npm` to say so explicitly):
+
+```shell
+laravel new example-app --rust --bun
+laravel new example-app --php --pnpm
+```
+
+The CLI then installs the dependencies with that package manager, removes the other package managers' lock files, and rewrites the `npm` and `npx` calls in the application's scripts (`package.json` for Rust and Go, `composer.json`'s `dev`, `dev:ssr`, `setup`, and `ci:check` for PHP) to use it, as the classic Laravel installer does.
+
 ### PHP applications
 
-Creating a PHP application requires PHP with its standard extensions, Composer, and Node.js (unless you pass `--no-node`).
+Creating a PHP application requires PHP with its standard extensions, Composer, and Node.js or the package manager you chose (unless you pass `--no-node`).
 
 When you choose PHP, the CLI asks the classic Laravel installer's questions about starter kits, your frontend stack (Blade, React, Svelte, Vue, or Livewire), authentication (Laravel's built-in authentication or WorkOS), and teams support. You may also pass options directly to skip the prompts, such as `--react`, `--livewire`, `--database`, `--phpunit`, `--workos`, `--teams`, or `--no-boost`. Passing any PHP-only option selects PHP automatically without asking which language you want. Run `laravel new --help` to see every available option.
 
 ### Rust and Go applications
 
-Creating a Rust or Go application requires Node.js, along with [Rust](https://rustup.rs) for Laravel for Rust or [Go](https://go.dev/dl) for Laravel for Go.
+Creating a Rust or Go application requires Node.js or the package manager you chose, along with [Rust](https://rustup.rs) for Laravel for Rust or [Go](https://go.dev/dl) for Laravel for Go.
 
 If Rust or Go isn't installed, the CLI offers to install it for you. Rust is installed with [rustup](https://rustup.rs), and Go's latest stable release is installed in `~/.laravel/go`, checked against the checksum go.dev publishes. Both add themselves to your shell's `PATH`, and `laravel` finds them right away, so the next steps work in the same terminal. Rust also needs a C compiler: Xcode's command line tools on macOS (`xcode-select --install`), your distribution's `build-essential` or `gcc` on Linux, or the Visual Studio C++ build tools on Windows. Without a terminal, such as in agent mode, a missing toolchain fails with a message saying where to get it.
 
-For either language, the CLI downloads the latest stable release of the starter application from GitHub, creates `.env` with a new application key, installs npm dependencies, and compiles the application. A new Go application also gets the newest release of the framework that's compatible with the starter's, such as `v0.1.3` for a starter that requires `v0.1.0`, so it includes framework fixes released after the starter.
+For either language, the CLI downloads the latest stable release of the starter application from GitHub, creates `.env` with a new application key, installs its frontend dependencies, and compiles the application. A new Go application also gets the newest release of the framework that's compatible with the starter's, such as `v0.1.3` for a starter that requires `v0.1.0`, so it includes framework fixes released after the starter.
 
 ### Coding agents and automatic updates
 
@@ -103,7 +114,7 @@ cd example-app
 laravel dev
 ```
 
-In a PHP application, `laravel dev` runs `composer run dev`. In a Rust or Go application, it runs `npm run dev`.
+In a PHP application, `laravel dev` runs `composer run dev`. In a Rust or Go application, it runs the `dev` script with the package manager whose lock file the application has (`yarn dev`, `pnpm dev`, or `bun run dev`), and `npm run dev` otherwise.
 
 Because the CLI reserves `new` and `dev`, along with `--help` and `--version`, prefix an application command with `--` if it shares one of those names:
 

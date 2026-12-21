@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use crate::package_manager::PackageManager;
 use crate::project::Project;
 use crate::style::Colors;
 
@@ -32,8 +33,25 @@ pub fn program(tool: &str) -> String {
     match tool {
         "npm" | "npx" if cfg!(windows) => format!("{tool}.cmd"),
         "composer" | "herd" | "valet" if cfg!(windows) => format!("{tool}.bat"),
+        // npm installs these as `.cmd` shims, but Bun and standalone installers as executables...
+        "pnpm" | "yarn" if cfg!(windows) => windows_program(tool),
         tool => tool.to_owned(),
     }
+}
+
+/// The first `tool.exe` or `tool.cmd` on `PATH`, as the shell would find it, or `tool` itself.
+fn windows_program(tool: &str) -> String {
+    std::env::split_paths(&crate::toolchain::path())
+        .find_map(|directory| {
+            ["exe", "cmd"]
+                .into_iter()
+                .find(|extension| directory.join(format!("{tool}.{extension}")).is_file())
+                .map(|extension| match extension {
+                    "exe" => tool.to_owned(),
+                    extension => format!("{tool}.{extension}"),
+                })
+        })
+        .unwrap_or_else(|| tool.to_owned())
 }
 
 /// A command running `tool`, which also finds Rust and Go where their installers put them.
@@ -88,13 +106,18 @@ pub fn command(project: &Project, args: Vec<OsString>) -> Result<ExitCode> {
     replace(command)
 }
 
-/// Run the project's `npm run dev`, or `composer run dev` for PHP, which starts the server too.
+/// Run the project's `dev` script with the package manager its lock file names (npm without one),
+/// or `composer run dev` for PHP, which starts the server too.
 pub fn dev(project: &Project) -> Result<ExitCode> {
     let mut command = match project {
-        Project::Php(_) => tool("composer"),
-        Project::Rust(_) | Project::Go(_) => tool("npm"),
+        Project::Php(_) => {
+            let mut composer = tool("composer");
+            composer.args(["run", "dev"]);
+            composer
+        }
+        Project::Rust(root) | Project::Go(root) => PackageManager::detect(root).run_script("dev"),
     };
-    command.args(["run", "dev"]).current_dir(project.root());
+    command.current_dir(project.root());
     replace(command)
 }
 

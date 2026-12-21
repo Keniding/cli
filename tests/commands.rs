@@ -407,6 +407,127 @@ fn new_refuses_existing_directories_and_unsafe_names_and_needs_a_language_withou
     );
 }
 
+/// A fake `tool` in the test's `bin` directory that records its arguments in `<bin>/<tool>.log`.
+#[cfg(unix)]
+fn recording_tool(github: &GitHub, tool: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = github.path().join("bin").join(tool);
+    write(&path, "#!/bin/sh\necho \"$@\" >> \"$0.log\"\nexit 0\n");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.with_extension("log")
+}
+
+/// The Rust starter release, with a `package.json` whose scripts run npm and npm's lock file.
+#[cfg(unix)]
+fn github_with_node_scripts() -> GitHub {
+    let github = github();
+    let framework = github.path().join("framework");
+    github.release(
+        "laravel/rust",
+        "v0.3.0",
+        &[
+            ("Cargo.toml", &rust_manifest(&framework)),
+            ("src/lib.rs", ""),
+            ("src/main.rs", RUST_MAIN),
+            (".env.example", "APP_KEY=\n"),
+            (
+                "package.json",
+                "{\n    \"private\": true,\n    \"scripts\": {\n        \
+                 \"dev\": \"concurrently \\\"npm run dev:server\\\" \\\"npx vite\\\"\",\n        \
+                 \"build\": \"vp build\"\n    }\n}\n",
+            ),
+            ("package-lock.json", "{}\n"),
+        ],
+    );
+    github
+}
+
+#[cfg(unix)]
+#[test]
+fn creates_rust_applications_with_the_chosen_package_manager() {
+    let github = github_with_node_scripts();
+    let bun = recording_tool(&github, "bun");
+    let parent = github.path().join("projects");
+    fs::create_dir(&parent).unwrap();
+    let output = successful(
+        new_command(&github, &parent)
+            .args(["my-app", "--rust", "--bun"])
+            .output()
+            .unwrap(),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("bun dependencies installed  "),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(bun).unwrap(), "--version\ninstall\n");
+
+    // The scripts run Bun, and npm's lock file no longer pins versions Bun doesn't read...
+    let app = parent.join("my-app");
+    assert_eq!(
+        fs::read_to_string(app.join("package.json")).unwrap(),
+        "{\n    \"private\": true,\n    \"scripts\": {\n        \
+         \"dev\": \"concurrently \\\"bun run dev:server\\\" \\\"bunx vite\\\"\",\n        \
+         \"build\": \"vp build\"\n    }\n}\n"
+    );
+    assert!(!app.join("package-lock.json").exists());
+
+    // Without an option, the starter's lock file names npm, and nothing changes...
+    let mut command = new_command(&github, &parent);
+    let npm = recording_tool(&github, "npm");
+    successful(command.args(["npm-app", "--rust"]).output().unwrap());
+    assert!(
+        fs::read_to_string(npm)
+            .unwrap()
+            .ends_with("install --no-audit --no-fund --loglevel=error\n")
+    );
+    assert!(parent.join("npm-app/package-lock.json").is_file());
+    assert!(
+        fs::read_to_string(parent.join("npm-app/package.json"))
+            .unwrap()
+            .contains("npm run dev:server")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_runs_the_package_manager_the_lock_file_names() {
+    let github = github();
+    let app = created_app(&github);
+    let pnpm = recording_tool(&github, "pnpm");
+    let path = std::env::join_paths(
+        std::iter::once(github.path().join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    fs::write(app.join("pnpm-lock.yaml"), "").unwrap();
+    successful(laravel(&app).arg("dev").env("PATH", path).output().unwrap());
+    assert_eq!(fs::read_to_string(pnpm).unwrap(), "dev\n");
+}
+
+#[test]
+fn new_explains_a_missing_package_manager_before_downloading_anything() {
+    let github = github();
+    let parent = github.path().join("projects");
+    fs::create_dir(&parent).unwrap();
+    let empty = github.path().join("empty-bin");
+    fs::create_dir(&empty).unwrap();
+    let output = new_command(&github, &parent)
+        .args(["my-app", "--rust", "--pnpm"])
+        .env("PATH", &empty)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "`pnpm` isn't installed; install pnpm from https://pnpm.io/installation\n"
+    );
+    assert!(!parent.join("my-app").exists());
+}
+
 #[test]
 fn runs_rust_commands_from_subdirectories_without_cargo_output() {
     let github = github();

@@ -1,6 +1,7 @@
 //! `laravel new` for PHP, ported from laravel/installer's `NewCommand`: the same questions, in the
 //! same order and under the same conditions, followed by the same installation steps. The Git,
-//! GitHub, `--dev`, and pnpm, Bun, and Yarn options aren't ported.
+//! GitHub, and `--dev` options aren't ported. The `--npm`, `--pnpm`, `--bun`, and `--yarn` options
+//! apply to every language, so they live in [`crate::package_manager`].
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 
+use crate::package_manager::PackageManager;
 use crate::{prompt, run, style};
 
 const DATABASE_DRIVERS: [&str; 5] = ["mysql", "mariadb", "pgsql", "sqlite", "sqlsrv"];
@@ -50,9 +52,6 @@ pub struct PhpOptions {
     /// Install the PHPUnit testing framework
     #[arg(long)]
     pub phpunit: bool,
-    /// Install and build NPM dependencies
-    #[arg(long)]
-    pub npm: bool,
     /// Skip installing and building NPM dependencies
     #[arg(long)]
     pub no_node: bool,
@@ -68,6 +67,10 @@ pub struct PhpOptions {
     /// Forces install even if the directory already exists
     #[arg(short, long)]
     pub force: bool,
+    /// The package manager from `--npm`, `--pnpm`, `--bun`, or `--yarn`, which `ask` makes npm when
+    /// none was given, as laravel/installer does.
+    #[arg(skip)]
+    pub package_manager: Option<PackageManager>,
 }
 
 impl PhpOptions {
@@ -85,7 +88,6 @@ impl PhpOptions {
             (self.no_authentication, "--no-authentication"),
             (self.pest, "--pest"),
             (self.phpunit, "--phpunit"),
-            (self.npm, "--npm"),
             (self.no_node, "--no-node"),
             (self.boost, "--boost"),
             (self.no_boost, "--no-boost"),
@@ -169,13 +171,19 @@ pub fn ask(options: &mut PhpOptions, interactive: bool) -> Result<()> {
     for (tool, install) in [
         ("php", "install PHP from https://php.new"),
         ("composer", "install Composer from https://getcomposer.org"),
-    ]
-    .into_iter()
-    .chain((!options.no_node).then_some(("npm", "install Node.js from https://nodejs.org")))
-    {
+    ] {
         anyhow::ensure!(
             Command::new(run::program(tool)).arg("--version").output().is_ok(),
             "`{tool}` isn't installed; {install}"
+        );
+    }
+    if !options.no_node {
+        let manager = options.package_manager.unwrap_or_default();
+        anyhow::ensure!(
+            manager.is_installed(),
+            "`{}` isn't installed; {}",
+            manager.name(),
+            manager.install_hint()
         );
     }
     ensure_extensions_are_available()?;
@@ -190,8 +198,8 @@ pub fn ask(options: &mut PhpOptions, interactive: bool) -> Result<()> {
     if !options.no_boost {
         options.boost = true;
     }
-    if !options.no_node {
-        options.npm = true;
+    if !options.no_node && options.package_manager.is_none() {
+        options.package_manager = Some(PackageManager::Npm);
     }
 
     // Starter kit questions...
@@ -447,21 +455,29 @@ pub fn create(name: &str, options: &PhpOptions, interactive: bool) -> Result<Vec
         install_pest(&directory, options);
     }
 
-    let ran_npm = !options.no_node && {
-        for lock in ["yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"] {
-            let _ = fs::remove_file(directory.join(lock));
-        }
-        let npm = run::program("npm");
-        let in_app = |arguments: &[&str]| {
-            let mut command = command(&npm, arguments);
-            command.current_dir(&directory);
+    // laravel/installer's `installNodeDependencies`. `ask` always names a package manager when
+    // Node runs, as laravel/installer's `--npm` default does, so it runs without asking...
+    let manager = options
+        .package_manager
+        .unwrap_or_else(|| PackageManager::detect(&directory));
+    let ran_node = !options.no_node && {
+        configure_composer_scripts(&directory, manager);
+        manager.remove_other_lock_files(&directory);
+        let in_app = |command_line: &str| {
+            let mut words = command_line.split_whitespace();
+            let program = run::program(words.next().unwrap_or(manager.name()));
+            let mut command = command(&program, &words.collect::<Vec<_>>());
+            command.env("PATH", crate::toolchain::path()).current_dir(&directory);
             command
         };
-        optional(style::task("Installing npm packages...", "Packages installed", || {
-            succeed(&mut in_app(&["install", "--ignore-scripts"]))
-        }));
+        let label = manager.name();
+        optional(style::task(
+            &format!("Installing {label} packages..."),
+            "Packages installed",
+            || succeed(&mut in_app(&manager.install_command())),
+        ));
         optional(style::task("Building assets...", "Assets built", || {
-            succeed(&mut in_app(&["run", "build"]))
+            succeed(&mut in_app(&manager.build_command()))
         }));
         true
     };
@@ -471,8 +487,8 @@ pub fn create(name: &str, options: &PhpOptions, interactive: bool) -> Result<Vec
     }
 
     let mut steps = vec![format!("cd {name}")];
-    if !ran_npm && !options.no_node {
-        steps.push("npm install --ignore-scripts && npm run build".to_owned());
+    if !ran_node && !options.no_node {
+        steps.push(format!("{} && {}", manager.install_command(), manager.build_command()));
     }
     steps.push(match parked {
         true => format!("Open: {app_url}"),
@@ -667,13 +683,42 @@ fn agent_name(key: &str) -> String {
 
 /// Write `composer.json` the way Composer does: four-space indents and a trailing newline.
 fn write_composer_json(path: &Path, content: &serde_json::Value) -> Result<()> {
-    use serde::Serialize;
-    let mut json = Vec::new();
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
-    content.serialize(&mut serde_json::Serializer::with_formatter(&mut json, formatter))?;
-    json.push(b'\n');
-    fs::write(path, json)?;
-    Ok(())
+    crate::package_manager::write_json(path, content, "    ".to_owned())
+}
+
+/// laravel/installer's `configureComposerScripts`: make the Composer scripts that call npm and npx
+/// call `manager` instead. `composer.json` stays untouched when nothing changes, as for npm.
+fn configure_composer_scripts(directory: &Path, manager: PackageManager) {
+    let path = directory.join("composer.json");
+    let Ok(mut content) = fs::read_to_string(&path)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| Ok(serde_json::from_str::<serde_json::Value>(&json)?))
+    else {
+        return;
+    };
+    let mut changed = false;
+    for key in ["dev", "dev:ssr", "setup", "ci:check"] {
+        let Some(script) = content["scripts"].get_mut(key) else {
+            continue;
+        };
+        // A script is a command line, or a list of them...
+        let lines: Vec<&mut serde_json::Value> = match script {
+            serde_json::Value::Array(lines) => lines.iter_mut().collect(),
+            line => vec![line],
+        };
+        for line in lines {
+            if let Some(text) = line.as_str() {
+                let rewritten = manager.rewrite_script(text);
+                if rewritten != text {
+                    *line = rewritten.into();
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        let _ = write_composer_json(&path, &content);
+    }
 }
 
 /// The commands in `composer.json`'s `extra.laravel.installer.<hook>`, with Composer's `@php` and
